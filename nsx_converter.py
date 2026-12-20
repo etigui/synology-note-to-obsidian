@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Convert Synology Note Station NSX exports to Markdown. Requires markdownify."""
-import argparse, json, re, shutil, zipfile, os
+import argparse, hashlib, json, re, shutil, zipfile, os
 from pathlib import Path, PurePosixPath
 from datetime import datetime, timezone
 from collections import Counter
@@ -20,8 +20,10 @@ class SynologyMarkdownConverter(MarkdownConverter):
         return '- [ ] '
 
 
-def convert_content(content):
+def convert_content(content, image_resolver=None):
     soup = BeautifulSoup(content, 'html.parser')
+    if image_resolver is not None:
+        image_resolver(soup)
     # Strip HTML formatting whitespace after checkboxes so that labels
     # (including text inside spans) remain on the same Markdown line.
     for checkbox in soup.select('input.syno-notestation-editor-checkbox'):
@@ -33,6 +35,117 @@ def convert_content(content):
             else:
                 sibling.extract()
     return SynologyMarkdownConverter(heading_style='ATX', bullets='-').convert(str(soup)).strip()
+
+
+# Supported image extensions used by Obsidian and common Note Station exports.
+IMAGE_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp',
+                    '.tif', '.tiff', '.svg', '.avif', '.ico', '.heic', '.heif'}
+
+
+def image_extension(data, filename):
+    # Prefer the actual file format when recognizable; exports may omit extensions.
+    if data.startswith(b'\xff\xd8\xff'):
+        return '.jpg'
+    if data.startswith(b'\x89PNG\r\n\x1a\n'):
+        return '.png'
+    if data.startswith((b'GIF87a', b'GIF89a')):
+        return '.gif'
+    if data[:4] == b'RIFF' and data[8:12] == b'WEBP':
+        return '.webp'
+    ext = PurePosixPath(filename).suffix.lower()
+    return ext if ext in IMAGE_EXTENSIONS else None
+
+
+def resolve_note_images(soup, note, names, read, assets, markdown_path, output):
+    """Map Note Station image refs to locally exported attachment files."""
+    metadata = note.get('attachment') or {}
+    if not isinstance(metadata, dict):
+        return [{'status': 'unresolved', 'reason': 'invalid_attachment_metadata'}]
+    by_ref = {}
+    for key, entry in metadata.items():
+        if isinstance(entry, dict) and isinstance(entry.get('ref'), str) and entry['ref']:
+            by_ref.setdefault(entry['ref'], []).append((key, entry))
+
+    results = []
+    seen = set()
+    for img in soup.find_all('img'):
+        ref = img.get('ref')
+        if not ref:
+            parent = img.find_parent(attrs={'ref': True})
+            ref = parent.get('ref') if parent is not None else None
+        matches = by_ref.get(ref, [])
+        if len(matches) != 1:
+            src = img.get('src', '')
+            # Leave ordinary web images unchanged and report them for review.
+            reason = 'missing_or_ambiguous_ref' if ref or 'syno-notestation-image-object' in img.get('class', []) or src.startswith('3rdparty/') else 'external_or_unmapped_image'
+            results.append({'ref': ref, 'status': 'unresolved', 'reason': reason})
+            continue
+        key, entry = matches[0]
+        seen.add(key)
+        result = {'id': key, 'ref': ref, 'name': entry.get('name'), 'status': 'unresolved'}
+        results.append(result)
+        if entry.get('type') != 'image':
+            result['reason'] = 'unsupported_attachment_type'
+            continue
+        digest = str(entry.get('md5') or '').lower()
+        digest = digest if re.fullmatch(r'[0-9a-f]{32}', digest) else ''
+        filename = PurePosixPath(str(entry.get('name') or key)).name
+        stems = [f'file_{digest}', digest] if digest else []
+        stems += [str(key), filename]
+        candidates = []
+        for stem in stems:
+            if not stem:
+                continue
+            for name in names:
+                basename = PurePosixPath(name).name
+                if basename == stem or PurePosixPath(basename).stem == stem:
+                    if name not in candidates:
+                        candidates.append(name)
+        if not candidates:
+            result['reason'] = 'attachment_file_not_found'
+            continue
+        found = None
+        for candidate in candidates:
+            try:
+                data = read(candidate)
+                actual = hashlib.md5(data).hexdigest()
+                if digest and actual != digest:
+                    continue
+                ext = image_extension(data, filename)
+                if not ext:
+                    continue
+                found = (candidate, data, actual, ext)
+                break
+            except (OSError, KeyError, zipfile.BadZipFile):
+                continue
+        if found is None:
+            result['reason'] = 'attachment_unreadable_hash_mismatch_or_unknown_format'
+            continue
+        # Without a checksum, do not guess between multiple same-named files.
+        if not digest and len(candidates) != 1:
+            result['reason'] = 'ambiguous_attachment_file'
+            continue
+        candidate, data, actual, ext = found
+        asset = assets / f'file_{actual}{ext}'
+        try:
+            assets.mkdir(parents=True, exist_ok=True)
+            if not asset.exists():
+                asset.write_bytes(data)
+        except OSError:
+            result['reason'] = 'attachment_write_failed'
+            continue
+        relative = Path(os.path.relpath(asset, markdown_path.parent)).as_posix()
+        # Replace only the placeholder source, leaving its position and alt text intact.
+        img['src'] = relative
+        result.update(status='embedded', source=candidate, path=asset.relative_to(output).as_posix())
+
+    # Keep unreferenced or unsupported attachments in recovery and report them.
+    for key, entry in metadata.items():
+        if key not in seen:
+            results.append({'id': key,
+                            'name': entry.get('name') if isinstance(entry, dict) else None,
+                            'status': 'unresolved', 'reason': 'no_matching_image_reference'})
+    return results
 
 
 # Sanitize filenames for cross-platform compatibility, including Windows.
@@ -173,7 +286,11 @@ def main():
             content = n.get('content','')
             if not isinstance(content,str): raise ValueError('Unexpected content type')
             # Convert HTML to Markdown, preserving Note Station task states.
-            body = convert_content(content)
+            attachment_results = []
+            def resolve_images(soup):
+                attachment_results.extend(resolve_note_images(soup, n, names, read, p.parent/'_Attachments', p, out))
+            body = convert_content(content, resolve_images)
+            item['attachments'] = attachment_results
             created = date(n.get('ctime'))
             modified = date(n.get('mtime'))
             # Keep only creation and modification dates in YAML front matter.
@@ -185,7 +302,7 @@ def main():
             # Preserve the original modification time on the generated file.
             if modified:
                 t = datetime.fromisoformat(modified).timestamp(); os.utime(p,(t,t))
-            item.update(status='converted',path=str(p.relative_to(out)),trash=trashed,attachment_review=bool(n.get('attachment') or re.search(r'<img\b',content,re.I)),unknown_notebook=n.get('parent_id') not in folders)
+            item.update(status='converted',path=str(p.relative_to(out)),trash=trashed,attachment_review=any(x['status'] != 'embedded' for x in attachment_results),unknown_notebook=n.get('parent_id') not in folders)
         except Exception as e: item.update(status='error',error=str(e))
     # Preserve all other archive files, without guessing attachment mappings.
     for name in names:
