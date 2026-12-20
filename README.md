@@ -9,7 +9,9 @@ A Python script (`nsx_converter.py`) that converts Synology Note Station `.nsx` 
 - An unencrypted Note Station export (`.nsx`), or its extracted directory
 
 ```bash
-python -m pip install markdownify
+python -m venv .venv
+source .venv/bin/activate
+pip install markdownify
 ```
 
 ## Usage
