@@ -1,3 +1,10 @@
+# Synology Note Station exports
+*.nsx
+!examples/**/*.nsx
+
+# Generated Obsidian exports
+obsidian-export/
+
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[codz]
